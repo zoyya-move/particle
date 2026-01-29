@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <title>Perfect Saturn</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #020205; font-family: monospace; }
+        
+        #cam-container {
+            position: absolute; 
+            top: 20px; right: 20px;
+            width: 240px; height: 180px;
+            border: 2px solid #00ffcc; border-radius: 8px;
+            overflow: hidden; z-index: 100; background: #000;
+            box-shadow: 0 0 25px rgba(0, 255, 204, 0.5);
+        }
+        #webcam {
+            width: 100%; height: 100%; object-fit: cover;
+            transform: scaleX(-1);
+        }
+        
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; text-align: center; font-weight: bold;
+            text-shadow: 0 0 20px #00ffcc;
+        }
+    </style>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loading">Memuat Partikel...</div>
+    
+    <div id="cam-container">
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FontLoader } from 'three/addons/loaders/FontLoader.js';
+        import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
+        import { MeshSurfaceSampler } from 'three/addons/math/MeshSurfaceSampler.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- KONFIGURASI ---
+        const PARTICLE_COUNT = 30000; 
+        const PARTICLE_SIZE = 14.0;   
+        const LERP_SPEED = 0.2; 
+        
+        // --- FISIKA LEDAKAN ---
+        const EXPLOSION_FORCE = 800;  
+        const DRAG = 0.99;            
+
+        let currentMode = 'wander';   
+        let previousMode = 'wander'; 
+
+        let scene, camera, renderer, particlesMesh;
+        let composer; 
+        let particlesData = []; 
+        
+        let offsetText = [];
+        let offsetSaturn = [];
+        
+        let handPosition3D = new THREE.Vector3(0, 0, 0);
+        let smoothedHandPos = new THREE.Vector3(0, 0, 0);
+        let isHandDetected = false;
+
+        const loadingEl = document.getElementById('loading');
+        const videoElement = document.getElementById('webcam');
+
+        init();
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.0015);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 10000);
+            camera.position.z = 1000; 
+
+            renderer = new THREE.WebGLRenderer({ antialias: false }); 
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            document.body.appendChild(renderer.domElement);
+
+            // --- SETUP POST-PROCESSING (GLOW) ---
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(
+                new THREE.Vector2(window.innerWidth, window.innerHeight),
+                1.5,  // Strength
+                0.4,  // Radius
+                0.1   // Threshold
+            );
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            calculateSaturnOffsets();
+
+            const loader = new FontLoader();
+            loader.load('https://unpkg.com/three@0.160.0/examples/fonts/helvetiker_bold.typeface.json', function (font) {
+                calculateTextOffsets(font); 
+                createParticleSystem();
+                initHandTracking();
+            });
+
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function calculateTextOffsets(font) {
+            const textGeo = new TextGeometry("I LOVE YOU", {
+                font: font, size: 60, height: 10, curveSegments: 4, bevelEnabled: false
+            });
+            textGeo.center();
+            const material = new THREE.MeshBasicMaterial();
+            const mesh = new THREE.Mesh(textGeo, material);
+            const sampler = new MeshSurfaceSampler(mesh).build();
+            const tempPosition = new THREE.Vector3();
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                sampler.sample(tempPosition); 
+                offsetText.push(new THREE.Vector3(tempPosition.x, tempPosition.y, tempPosition.z));
+            }
+        }
+
+        function calculateSaturnOffsets() {
+            const sphereRadius = 110;
+            const ringInner = 150;
+            const ringOuter = 320;
+            const tiltRotation = new THREE.Euler(0.3, 0, 0.2); 
+            for (let i = 0; i < PARTICLE_COUNT * 0.3; i++) {
+                const vec = new THREE.Vector3();
+                const u = Math.random();
+                const v = Math.random();
+                const theta = 2 * Math.PI * u;
+                const phi = Math.acos(2 * v - 1);
+                vec.x = sphereRadius * Math.sin(phi) * Math.cos(theta);
+                vec.y = sphereRadius * Math.sin(phi) * Math.sin(theta);
+                vec.z = sphereRadius * Math.cos(phi);
+                vec.applyEuler(tiltRotation);
+                offsetSaturn.push(vec);
+            }
+            for (let i = 0; i < PARTICLE_COUNT * 0.7; i++) {
+                 const vec = new THREE.Vector3();
+                 const angle = Math.random() * Math.PI * 2;
+                 const radius = Math.sqrt(Math.random()) * (ringOuter - ringInner) + ringInner;
+                 vec.x = radius * Math.cos(angle);
+                 vec.y = (Math.random() - 0.5) * 8; 
+                 vec.z = radius * Math.sin(angle);
+                 vec.applyEuler(tiltRotation);
+                 offsetSaturn.push(vec);
+            }
+        }
+
+        function createParticleSystem() {
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const colors = new Float32Array(PARTICLE_COUNT * 3);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 3000;
+                positions[i * 3 + 1] = (Math.random() - 0.5) * 2000;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 3000;
+                
+                colors[i] = 1.0; colors[i+1] = 1.0; colors[i+2] = 1.0;
+
+                particlesData.push({
+                    velocity: new THREE.Vector3(
+                        (Math.random() - 0.5) * 5, 
+                        (Math.random() - 0.5) * 5, 
+                        (Math.random() - 0.5) * 5
+                    )
+                });
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const circleTexture = createCircleTexture();
+            const material = new THREE.PointsMaterial({
+                size: PARTICLE_SIZE,
+                vertexColors: true,
+                map: circleTexture, 
+                blending: THREE.AdditiveBlending,
+                transparent: true,
+                opacity: 1.0, 
+                depthWrite: false 
+            });
+
+            particlesMesh = new THREE.Points(geometry, material);
+            scene.add(particlesMesh);
+            loadingEl.style.display = 'none';
+            animate();
+        }
+
+        function createCircleTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 128; canvas.height = 128; 
+            const ctx = canvas.getContext('2d');
+            const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+            gradient.addColorStop(0, 'rgba(255,255,255,1)');
+            gradient.addColorStop(0.4, 'rgba(255,255,255,0.8)');
+            gradient.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0,0,128,128);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // --- HAND TRACKING ---
+        function initHandTracking() {
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+            hands.onResults(onHandsResult);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => { await hands.send({image: videoElement}); },
+                width: 320, height: 240 
+            });
+            cameraUtils.start();
+        }
+
+        function onHandsResult(results) {
+            const hands = results.multiHandLandmarks;
+            if (hands && hands.length > 0) {
+                isHandDetected = true;
+                updateHandPosition(hands[0]);
+                detectGesture(hands[0]);
+            } else {
+                isHandDetected = false;
+                if(currentMode !== 'wander') setStatus('wander');
+            }
+        }
+
+        function updateHandPosition(landmarks) {
+            const x = (1 - landmarks[9].x) * 2 - 1; 
+            const y = -(landmarks[9].y * 2 - 1);    
+            const targetX = x * 1100; 
+            const targetY = y * 700;
+            handPosition3D.set(targetX, targetY, 0);
+        }
+
+        function detectGesture(landmarks) {
+            const isIndexUp = landmarks[8].y < landmarks[6].y;
+            const isMiddleUp = landmarks[12].y < landmarks[10].y;
+            const isRingUp = landmarks[16].y < landmarks[14].y;
+            const isPinkyUp = landmarks[20].y < landmarks[18].y;
+
+            if (isIndexUp && isMiddleUp && !isRingUp && !isPinkyUp) {
+                setStatus('text');
+            }
+            else if (!isIndexUp && !isMiddleUp && !isRingUp && !isPinkyUp) {
+                setStatus('saturn');
+            }
+            else if (isIndexUp && isMiddleUp && isRingUp && isPinkyUp) {
+                setStatus('cloud');
+            } 
+        }
+
+        function setStatus(mode) {
+            if (currentMode === mode) return; 
+
+            if ((previousMode === 'saturn' || previousMode === 'text') && mode === 'cloud') {
+                triggerExplosion();
+            }
+
+            if (mode === 'wander') resetWanderVelocity();
+
+            previousMode = currentMode; 
+            currentMode = mode;
+        }
+
+        function resetWanderVelocity() {
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                particlesData[i].velocity.set(
+                    (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 5
+                );
+            }
+        }
+
+        function triggerExplosion() {
+            const positions = particlesMesh.geometry.attributes.position.array;
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const ix = i * 3; const iy = i * 3 + 1; const iz = i * 3 + 2;
+                
+                let dirX = positions[ix] - smoothedHandPos.x;
+                let dirY = positions[iy] - smoothedHandPos.y;
+                let dirZ = positions[iz] - smoothedHandPos.z;
+
+                const len = Math.sqrt(dirX*dirX + dirY*dirY + dirZ*dirZ);
+                if (len > 0.001) { dirX/=len; dirY/=len; dirZ/=len; } else { dirY=1; }
+
+                const force = EXPLOSION_FORCE * (0.8 + Math.random() * 0.6); 
+                particlesData[i].velocity.set(dirX * force, dirY * force, dirZ * force);
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if (!particlesMesh) return;
+
+            const positions = particlesMesh.geometry.attributes.position.array;
+            const colors = particlesMesh.geometry.attributes.color.array;
+
+            smoothedHandPos.lerp(handPosition3D, LERP_SPEED);
+
+            let targetColor = new THREE.Color();
+            
+            // --- WARNA ---
+            if (currentMode === 'text') {
+                // Pink Stabil (Intensitas normal 1.0 agar tidak silau)
+                targetColor.set(1.0, 0.1, 0.6); 
+            } else if (currentMode === 'saturn') {
+                // UPDATE: Emas Lebih Gelap/Deep (0.7) 
+                // Agar saat partikel menumpuk tidak jadi putih silau
+                targetColor.set(0.7, 0.4, 0.05); 
+            } else {
+                // Biru Wander
+                targetColor.set(0.3, 0.6, 1.5); 
+            }
+            
+            const time = Date.now() * 0.001;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const ix = i * 3; const iy = i * 3 + 1; const iz = i * 3 + 2;
+                const data = particlesData[i];
+
+                if (currentMode === 'cloud') {
+                    positions[ix] += data.velocity.x;
+                    positions[iy] += data.velocity.y;
+                    positions[iz] += data.velocity.z;
+                    data.velocity.multiplyScalar(DRAG);
+
+                    if (positions[ix] > 3000) positions[ix] = -3000;
+                    if (positions[ix] < -3000) positions[ix] = 3000;
+                    if (positions[iy] > 2000) positions[iy] = -2000;
+                    if (positions[iy] < -2000) positions[iy] = 2000;
+                    if (positions[iz] > 3000) positions[iz] = -3000;
+                    if (positions[iz] < -3000) positions[iz] = 3000;
+
+                    targetColor.setHSL((time * 2 + i * 0.00005) % 1, 1.0, 0.7);
+
+                } else if (currentMode === 'wander') {
+                    positions[ix] += data.velocity.x;
+                    positions[iy] += data.velocity.y;
+                    positions[iz] += data.velocity.z;
+                    if (positions[ix] > 2500) positions[ix] = -2500;
+                    if (positions[ix] < -2500) positions[ix] = 2500;
+                    if (positions[iy] > 1800) positions[iy] = -1800;
+                    if (positions[iy] < -1800) positions[iy] = 1800;
+                    if (positions[iz] > 2500) positions[iz] = -2500;
+                    if (positions[iz] < -2500) positions[iz] = 2500;
+
+                } else {
+                    // Mode Bentuk
+                    let offsetVec;
+                    if (currentMode === 'text') offsetVec = offsetText[i % offsetText.length];
+                    else offsetVec = offsetSaturn[i % offsetSaturn.length];
+
+                    const targetX = smoothedHandPos.x + offsetVec.x;
+                    const targetY = smoothedHandPos.y + offsetVec.y;
+                    const targetZ = smoothedHandPos.z + offsetVec.z;
+
+                    positions[ix] += (targetX - positions[ix]) * LERP_SPEED;
+                    positions[iy] += (targetY - positions[iy]) * LERP_SPEED;
+                    positions[iz] += (targetZ - positions[iz]) * LERP_SPEED;
+                    
+                    data.velocity.set(0,0,0);
+                }
+
+                // Apply Colors
+                if (currentMode === 'cloud') {
+                    colors[ix] = targetColor.r;
+                    colors[ix+1] = targetColor.g;
+                    colors[ix+2] = targetColor.b;
+                } else {
+                    colors[ix] = THREE.MathUtils.lerp(colors[ix], targetColor.r, 0.1);
+                    colors[ix+1] = THREE.MathUtils.lerp(colors[ix+1], targetColor.g, 0.1);
+                    colors[ix+2] = THREE.MathUtils.lerp(colors[ix+2], targetColor.b, 0.1);
+                }
+            }
+
+            particlesMesh.geometry.attributes.position.needsUpdate = true;
+            particlesMesh.geometry.attributes.color.needsUpdate = true;
+
+            composer.render();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+    </script>
+</body>
+</html>
